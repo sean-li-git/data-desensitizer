@@ -438,213 +438,240 @@ ipcMain.handle('desensitize', async (event, { sheetNames, sheets, configs, baseK
 
     const resultSheets = {};
 
+    // ====== 列名分组共享池（跨 Sheet/跨列一致性脱敏） ======
+    // 按"规范化列名 + 策略"分组，同名同策略的列共享映射表与参数。
+    // 列名相同的列 → 同一原始值脱敏为同一结果。
+    // 列名为空的列各自独立（用 __solo__ 唯一键）。
+    const pools = {};
+    const normHeader = h => String(h === undefined || h === null ? '' : h).trim();
+    const poolKeyOf = (hdr, strategy, colIndex, sheetName) => {
+      if (!hdr) return `__solo__|${sheetName}|${colIndex}`;
+      return `${strategy}|${hdr}`;
+    };
+    function getPool(pkey, baseColKey) {
+      if (pools[pkey]) return pools[pkey];
+      const p = { map: new Map(), counter: 1, params: {}, rangeNums: [] };
+      // 从基准密钥继承字符串映射
+      if (baseColKey?.mappings && ['mapping','fakename','format-replace'].includes(baseColKey.strategy)) {
+        for (const [o, m] of Object.entries(baseColKey.mappings)) {
+          p.map.set(o, m);
+          const match = String(m).match(/(\d+)$/);
+          if (match) { const n = parseInt(match[1]); if (n >= p.counter) p.counter = n + 1; }
+        }
+      }
+      // 从基准密钥继承数值类参数
+      if (baseColKey?.params) {
+        if (baseColKey.params.factor !== undefined) p.params.factor = baseColKey.params.factor;
+        if (baseColKey.params.offset !== undefined) p.params.offset = baseColKey.params.offset;
+        if (baseColKey.params.offsetDays !== undefined) p.params.offsetDays = baseColKey.params.offsetDays;
+        if (baseColKey.params.noisePercent !== undefined) p.params.noisePercent = baseColKey.params.noisePercent;
+      }
+      pools[pkey] = p;
+      return p;
+    }
+
+    // ---- Pass 1: 收集元信息 ----
+    const colMeta = [];
     for (const sheetName of sheetNames) {
       const sheetInfo = sheets[sheetName];
       const data = sheetInfo.data;
       const formulas = sheetInfo.formulas || {};
       const config = configs[sheetName] || [];
+      if (!data || data.length < 2) continue;
+      for (const cc of config) {
+        const { colIndex, strategy, params } = cc;
+        if (strategy === 'none') continue;
+        const hasNonEmpty = data.slice(1).some(r => {
+          const v = r[colIndex];
+          return v !== undefined && v !== null && v !== '';
+        });
+        if (!hasNonEmpty) continue;
+        const rawHeader = data[0] ? data[0][colIndex] : '';
+        const header = normHeader(rawHeader) || `列${colIndex + 1}`;
+        const poolHdr = normHeader(rawHeader);
+        const pkey = poolKeyOf(poolHdr, strategy, colIndex, sheetName);
+        const baseColKey = baseKeyData?.sheets?.[sheetName]?.columns?.[colIndex];
+        colMeta.push({ sheetName, colIndex, strategy, params: { ...params }, type: cc.type, header, pkey, baseColKey, formulas, data });
+      }
+    }
 
+    // ---- Pass 2: 预填充 pool ----
+    for (const m of colMeta) {
+      const { colIndex, strategy, params, pkey, baseColKey, data, formulas } = m;
+      const pool = getPool(pkey, baseColKey);
+
+      if (strategy === 'mapping') {
+        const prefix = params?.prefix || 'A';
+        if (!pool.params.prefix) pool.params.prefix = prefix;
+        for (let row = 1; row < data.length; row++) {
+          if (formulas[row] && formulas[row][colIndex]) continue;
+          const val = String(data[row][colIndex] || '');
+          if (val && !pool.map.has(val)) {
+            pool.map.set(val, `${pool.params.prefix}${String(pool.counter).padStart(3, '0')}`);
+            pool.counter++;
+          }
+        }
+      } else if (strategy === 'fakename') {
+        for (let row = 1; row < data.length; row++) {
+          if (formulas[row] && formulas[row][colIndex]) continue;
+          const val = String(data[row][colIndex] || '');
+          if (val && !pool.map.has(val)) pool.map.set(val, randomChineseName());
+        }
+      } else if (strategy === 'format-replace') {
+        const colType = m.type;
+        for (let row = 1; row < data.length; row++) {
+          if (formulas[row] && formulas[row][colIndex]) continue;
+          const val = String(data[row][colIndex] || '');
+          if (val && !pool.map.has(val)) {
+            let fake;
+            if (colType === 'idcard') fake = randomIdCard();
+            else if (colType === 'bankcard') fake = randomBankCard();
+            else if (colType === 'phone') fake = randomPhone();
+            else fake = `FAKE-${String(pool.map.size + 1).padStart(4, '0')}`;
+            pool.map.set(val, fake);
+          }
+        }
+      } else if (strategy === 'scale') {
+        if (pool.params.factor === undefined) {
+          const uf = params?.factor;
+          pool.params.factor = (uf !== undefined && uf !== '' && !isNaN(Number(uf))) ? Number(uf) : (0.5 + Math.random() * 0.8);
+        }
+      } else if (strategy === 'scale-noise') {
+        if (pool.params.factor === undefined) {
+          const uf = params?.factor;
+          pool.params.factor = (uf !== undefined && uf !== '' && !isNaN(Number(uf))) ? Number(uf) : (0.5 + Math.random() * 0.8);
+        }
+        if (pool.params.noisePercent === undefined) {
+          const un = params?.noisePercent;
+          pool.params.noisePercent = (un !== undefined && un !== '' && !isNaN(Number(un))) ? Number(un) : 2;
+        }
+      } else if (strategy === 'offset') {
+        if (pool.params.offset === undefined) {
+          const uo = params?.offset;
+          pool.params.offset = (uo !== undefined && uo !== '' && !isNaN(Number(uo))) ? Number(uo) : Math.floor(Math.random() * 10000 - 5000);
+        }
+      } else if (strategy === 'date-offset') {
+        if (pool.params.offsetDays === undefined) {
+          const ud = params?.offsetDays;
+          pool.params.offsetDays = (ud !== undefined && ud !== '' && !isNaN(Number(ud))) ? Number(ud) : Math.floor(Math.random() * 365 - 180);
+        }
+      } else if (strategy === 'range-map') {
+        for (let row = 1; row < data.length; row++) {
+          if (formulas[row] && formulas[row][colIndex]) continue;
+          const v = Number(data[row][colIndex]);
+          if (!isNaN(v) && data[row][colIndex] !== '') pool.rangeNums.push(v);
+        }
+        if (pool.params.newMin === undefined) {
+          const nm = params?.newMin;
+          pool.params.newMin = (nm !== undefined && nm !== '' && !isNaN(Number(nm))) ? Number(nm) : 1000;
+        }
+        if (pool.params.newMax === undefined) {
+          const nx = params?.newMax;
+          pool.params.newMax = (nx !== undefined && nx !== '' && !isNaN(Number(nx))) ? Number(nx) : 10000;
+        }
+      }
+    }
+    // range-map 的 origMin/Max 从全部同名列的数据汇总决定
+    for (const pkey of Object.keys(pools)) {
+      const p = pools[pkey];
+      if (p.rangeNums && p.rangeNums.length > 0 && p.params.origMin === undefined) {
+        p.params.origMin = Math.min(...p.rangeNums);
+        p.params.origMax = Math.max(...p.rangeNums);
+      }
+    }
+
+    // ---- Pass 3: 执行替换 ----
+    for (const sheetName of sheetNames) {
+      const sheetInfo = sheets[sheetName];
+      const data = sheetInfo.data;
+      const formulas = sheetInfo.formulas || {};
       if (!data || data.length < 2) {
         resultSheets[sheetName] = { data: [...data], formulas };
         continue;
       }
+      resultSheets[sheetName] = { data: data.map(r => [...r]), formulas };
+      keyData.sheets[sheetName] = { columns: {} };
+    }
+    for (const m of colMeta) {
+      const { sheetName, colIndex, strategy, pkey, header, data, formulas } = m;
+      const resultData = resultSheets[sheetName].data;
+      const pool = pools[pkey];
+      const colKey = { strategy, header: String(header), params: {}, mappings: {}, poolKey: pkey };
 
-      const resultData = data.map(row => [...row]);
-      const sheetKey = { columns: {} };
-
-      for (const colConfig of config) {
-        const { colIndex, strategy, params } = colConfig;
-        if (strategy === 'none') continue;
-
-        // 整列数据为空（表头以下无任何非空值）→ 跳过不脱敏
-        const hasNonEmpty = data.slice(1).some(row => {
-          const v = row[colIndex];
-          return v !== undefined && v !== null && v !== '';
-        });
-        if (!hasNonEmpty) continue;
-
-        // 记录列名到密钥中，方便还原时核对
-        const headerName = data[0] ? (data[0][colIndex] || `列${colIndex + 1}`) : `列${colIndex + 1}`;
-        const colKey = { strategy, header: String(headerName), params: { ...params }, mappings: {} };
-
-        // 获取基准密钥中该列的已有数据（如果有的话）
-        const baseColKey = baseKeyData?.sheets?.[sheetName]?.columns?.[colIndex];
-
-        if (strategy === 'mapping') {
-          // 映射替换
-          const prefix = params?.prefix || 'A';
-          const uniqueValues = new Map();
-          let counter = 1;
-          // 如果有基准密钥的映射表，先载入已有映射
-          if (baseColKey?.mappings && (baseColKey.strategy === 'mapping' || baseColKey.strategy === 'fakename' || baseColKey.strategy === 'format-replace')) {
-            for (const [orig, masked] of Object.entries(baseColKey.mappings)) {
-              uniqueValues.set(orig, masked);
-              // 从已有映射中提取最大编号，避免新编号冲突
-              const match = masked.match(/(\d+)$/);
-              if (match) {
-                const num = parseInt(match[1]);
-                if (num >= counter) counter = num + 1;
-              }
-            }
-          }
-          for (let row = 1; row < data.length; row++) {
-            // 跳过有公式的单元格
-            if (formulas[row] && formulas[row][colIndex]) continue;
-            const val = String(data[row][colIndex] || '');
-            if (val && !uniqueValues.has(val)) {
-              uniqueValues.set(val, `${prefix}${String(counter).padStart(3, '0')}`);
-              counter++;
-            }
-          }
-          // 保存映射表（包含旧映射 + 新增映射）
-          colKey.mappings = Object.fromEntries(uniqueValues);
-          // 应用
-          for (let row = 1; row < data.length; row++) {
-            if (formulas[row] && formulas[row][colIndex]) continue;
-            const val = String(data[row][colIndex] || '');
-            if (uniqueValues.has(val)) {
-              resultData[row][colIndex] = uniqueValues.get(val);
-            }
-          }
-        } else if (strategy === 'fakename') {
-          // 随机假名替换
-          const uniqueValues = new Map();
-          // 复用基准密钥中已有的假名映射
-          if (baseColKey?.mappings) {
-            for (const [orig, masked] of Object.entries(baseColKey.mappings)) {
-              uniqueValues.set(orig, masked);
-            }
-          }
-          for (let row = 1; row < data.length; row++) {
-            if (formulas[row] && formulas[row][colIndex]) continue;
-            const val = String(data[row][colIndex] || '');
-            if (val && !uniqueValues.has(val)) {
-              uniqueValues.set(val, randomChineseName());
-            }
-          }
-          colKey.mappings = Object.fromEntries(uniqueValues);
-          for (let row = 1; row < data.length; row++) {
-            if (formulas[row] && formulas[row][colIndex]) continue;
-            const val = String(data[row][colIndex] || '');
-            if (uniqueValues.has(val)) {
-              resultData[row][colIndex] = uniqueValues.get(val);
-            }
-          }
-        } else if (strategy === 'scale') {
-          // 等比缩放：优先用用户指定值 > 基准密钥值 > 随机
-          const factor = params?.factor || baseColKey?.params?.factor || (0.5 + Math.random() * 0.8);
-          colKey.params.factor = factor;
-          for (let row = 1; row < data.length; row++) {
-            // 跳过有公式的单元格
-            if (formulas[row] && formulas[row][colIndex]) continue;
-            const val = Number(data[row][colIndex]);
-            if (!isNaN(val) && data[row][colIndex] !== '') {
-              resultData[row][colIndex] = Math.round(val * factor * 100) / 100;
-            }
-          }
-        } else if (strategy === 'scale-noise') {
-          // 等比缩放 + 随机扰动：优先用用户指定值 > 基准密钥值 > 随机
-          const factor = params?.factor || baseColKey?.params?.factor || (0.5 + Math.random() * 0.8);
-          const noisePercent = params?.noisePercent || baseColKey?.params?.noisePercent || 2;
-          colKey.params.factor = factor;
-          colKey.params.noisePercent = noisePercent;
-          const noises = {};
-          for (let row = 1; row < data.length; row++) {
-            if (formulas[row] && formulas[row][colIndex]) continue;
-            const val = Number(data[row][colIndex]);
-            if (!isNaN(val) && data[row][colIndex] !== '') {
-              const noise = val * (noisePercent / 100) * (Math.random() * 2 - 1);
-              noises[row] = noise;
-              resultData[row][colIndex] = Math.round((val * factor + noise) * 100) / 100;
-            }
-          }
-          colKey.noises = noises;
-        } else if (strategy === 'offset') {
-          // 固定偏移：优先用用户指定值 > 基准密钥值 > 随机
-          const offsetVal = params?.offset || baseColKey?.params?.offset || Math.floor(Math.random() * 10000 - 5000);
-          colKey.params.offset = offsetVal;
-          for (let row = 1; row < data.length; row++) {
-            if (formulas[row] && formulas[row][colIndex]) continue;
-            const val = Number(data[row][colIndex]);
-            if (!isNaN(val) && data[row][colIndex] !== '') {
-              resultData[row][colIndex] = Math.round((val + offsetVal) * 100) / 100;
-            }
-          }
-        } else if (strategy === 'range-map') {
-          // 区间映射
-          const nums = [];
-          for (let row = 1; row < data.length; row++) {
-            const val = Number(data[row][colIndex]);
-            if (!isNaN(val) && data[row][colIndex] !== '') nums.push(val);
-          }
-          const origMin = Math.min(...nums);
-          const origMax = Math.max(...nums);
-          const newMin = params?.newMin || 1000;
-          const newMax = params?.newMax || 10000;
-          colKey.params = { origMin, origMax, newMin, newMax };
-          for (let row = 1; row < data.length; row++) {
-            if (formulas[row] && formulas[row][colIndex]) continue;
-            const val = Number(data[row][colIndex]);
-            if (!isNaN(val) && data[row][colIndex] !== '') {
-              const mapped = origMax === origMin
-                ? (newMin + newMax) / 2
-                : newMin + (val - origMin) / (origMax - origMin) * (newMax - newMin);
-              resultData[row][colIndex] = Math.round(mapped * 100) / 100;
-            }
-          }
-        } else if (strategy === 'format-replace') {
-          // 格式保留替换（证件号、银行卡、手机号）
-          const colType = colConfig.type;
-          const uniqueValues = new Map();
-          // 复用基准密钥中已有的格式映射
-          if (baseColKey?.mappings) {
-            for (const [orig, masked] of Object.entries(baseColKey.mappings)) {
-              uniqueValues.set(orig, masked);
-            }
-          }
-          for (let row = 1; row < data.length; row++) {
-            if (formulas[row] && formulas[row][colIndex]) continue;
-            const val = String(data[row][colIndex] || '');
-            if (val && !uniqueValues.has(val)) {
-              let fake;
-              if (colType === 'idcard') fake = randomIdCard();
-              else if (colType === 'bankcard') fake = randomBankCard();
-              else if (colType === 'phone') fake = randomPhone();
-              else fake = `FAKE-${String(uniqueValues.size + 1).padStart(4, '0')}`;
-              uniqueValues.set(val, fake);
-            }
-          }
-          colKey.mappings = Object.fromEntries(uniqueValues);
-          for (let row = 1; row < data.length; row++) {
-            if (formulas[row] && formulas[row][colIndex]) continue;
-            const val = String(data[row][colIndex] || '');
-            if (uniqueValues.has(val)) {
-              resultData[row][colIndex] = uniqueValues.get(val);
-            }
-          }
-        } else if (strategy === 'date-offset') {
-          // 日期偏移：优先用用户指定值 > 基准密钥值 > 随机
-          const offsetDays = params?.offsetDays || baseColKey?.params?.offsetDays || Math.floor(Math.random() * 365 - 180);
-          colKey.params.offsetDays = offsetDays;
-          for (let row = 1; row < data.length; row++) {
-            if (formulas[row] && formulas[row][colIndex]) continue;
-            const val = data[row][colIndex];
-            if (!val) continue;
-            try {
-              const d = new Date(val);
-              if (!isNaN(d.getTime())) {
-                d.setDate(d.getDate() + offsetDays);
-                resultData[row][colIndex] = d.toISOString().split('T')[0];
-              }
-            } catch (e) {}
+      if (strategy === 'mapping' || strategy === 'fakename' || strategy === 'format-replace') {
+        colKey.params = strategy === 'mapping' ? { prefix: pool.params.prefix } : {};
+        colKey.mappings = Object.fromEntries(pool.map);
+        for (let row = 1; row < data.length; row++) {
+          if (formulas[row] && formulas[row][colIndex]) continue;
+          const val = String(data[row][colIndex] || '');
+          if (pool.map.has(val)) resultData[row][colIndex] = pool.map.get(val);
+        }
+      } else if (strategy === 'scale') {
+        const factor = pool.params.factor;
+        colKey.params = { factor };
+        for (let row = 1; row < data.length; row++) {
+          if (formulas[row] && formulas[row][colIndex]) continue;
+          const val = Number(data[row][colIndex]);
+          if (!isNaN(val) && data[row][colIndex] !== '') {
+            resultData[row][colIndex] = Math.round(val * factor * 100) / 100;
           }
         }
-
-        sheetKey.columns[colIndex] = colKey;
+      } else if (strategy === 'scale-noise') {
+        const factor = pool.params.factor;
+        const noisePercent = pool.params.noisePercent;
+        colKey.params = { factor, noisePercent };
+        const noises = {};
+        for (let row = 1; row < data.length; row++) {
+          if (formulas[row] && formulas[row][colIndex]) continue;
+          const val = Number(data[row][colIndex]);
+          if (!isNaN(val) && data[row][colIndex] !== '') {
+            const noise = val * (noisePercent / 100) * (Math.random() * 2 - 1);
+            noises[row] = noise;
+            resultData[row][colIndex] = Math.round((val * factor + noise) * 100) / 100;
+          }
+        }
+        colKey.noises = noises;
+      } else if (strategy === 'offset') {
+        const offsetVal = pool.params.offset;
+        colKey.params = { offset: offsetVal };
+        for (let row = 1; row < data.length; row++) {
+          if (formulas[row] && formulas[row][colIndex]) continue;
+          const val = Number(data[row][colIndex]);
+          if (!isNaN(val) && data[row][colIndex] !== '') {
+            resultData[row][colIndex] = Math.round((val + offsetVal) * 100) / 100;
+          }
+        }
+      } else if (strategy === 'range-map') {
+        const { origMin, origMax, newMin, newMax } = pool.params;
+        colKey.params = { origMin, origMax, newMin, newMax };
+        for (let row = 1; row < data.length; row++) {
+          if (formulas[row] && formulas[row][colIndex]) continue;
+          const val = Number(data[row][colIndex]);
+          if (!isNaN(val) && data[row][colIndex] !== '') {
+            const mapped = origMax === origMin
+              ? (newMin + newMax) / 2
+              : newMin + (val - origMin) / (origMax - origMin) * (newMax - newMin);
+            resultData[row][colIndex] = Math.round(mapped * 100) / 100;
+          }
+        }
+      } else if (strategy === 'date-offset') {
+        const offsetDays = pool.params.offsetDays;
+        colKey.params = { offsetDays };
+        for (let row = 1; row < data.length; row++) {
+          if (formulas[row] && formulas[row][colIndex]) continue;
+          const val = data[row][colIndex];
+          if (!val) continue;
+          try {
+            const d = new Date(val);
+            if (!isNaN(d.getTime())) {
+              d.setDate(d.getDate() + offsetDays);
+              resultData[row][colIndex] = d.toISOString().split('T')[0];
+            }
+          } catch (e) {}
+        }
       }
 
-      keyData.sheets[sheetName] = sheetKey;
-      resultSheets[sheetName] = { data: resultData, formulas };
+      keyData.sheets[sheetName].columns[colIndex] = colKey;
     }
 
     // ===== 生成操作报告 =====
